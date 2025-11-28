@@ -1,0 +1,286 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Web BLE Kitchen Label Printer — Niyama BT-58</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body{font-family:Arial,system-ui;max-width:720px;margin:18px auto;padding:12px}
+    input,select,button{font-size:16px;padding:10px;margin-top:6px;width:100%;box-sizing:border-box}
+    label{margin-top:10px;display:block}
+    .row{display:flex;gap:8px}
+    .row>input{flex:1}
+    #log{white-space:pre-wrap;background:#f6f6f6;padding:10px;margin-top:12px;min-height:120px}
+    header{display:flex;align-items:center;gap:12px}
+    header h2{margin:0}
+  </style>
+</head>
+<body>
+  <header>
+    <h2>Web BLE Kitchen Label Printer</h2>
+  </header>
+
+  <p>Printer model: <strong>Niyama BT-58 (BLE / ESC-POS)</strong><br/>
+  Use Chrome (Android/Windows/Mac) — click <em>Connect Printer</em> then <em>Print</em>.</p>
+
+  <button id="connectBtn">Connect Printer</button>
+  <div id="deviceInfo" style="margin-top:8px;color:#444"></div>
+
+  <label>Item
+    <input id="item" placeholder="Paneer Butter Masala" />
+  </label>
+
+  <label>Station
+    <select id="station">
+      <option>Hot Kitchen</option>
+      <option>Cold Kitchen</option>
+      <option>Tandoor</option>
+      <option>Bakery</option>
+    </select>
+  </label>
+
+  <div class="row">
+    <label style="flex:1">Shelf life (hours)
+      <input id="shelf" value="24" />
+    </label>
+    <label style="flex:1">Copies
+      <input id="copies" value="1" />
+    </label>
+  </div>
+
+  <div style="margin-top:10px">
+    <button id="printBtn" disabled>Print Label</button>
+  </div>
+
+  <div id="log"></div>
+
+<script>
+/*
+  Web BLE ESC/POS printer helper
+  - Targets BLE devices that expose a UART-like writable characteristic (common UUID: 0000ffe1...)
+  - If your BT-58 uses different UUIDs, the 'discover' step will let you pick device; we then scan its services/characteristics.
+*/
+
+const connectBtn = document.getElementById('connectBtn');
+const printBtn = document.getElementById('printBtn');
+const logEl = document.getElementById('log');
+const deviceInfo = document.getElementById('deviceInfo');
+
+let bleDevice = null;
+let bleServer = null;
+let writeCharacteristic = null;
+
+// Common UART / custom service UUID used by many BLE printers
+const knownServiceUUIDs = [
+  '0000ffe0-0000-1000-8000-00805f9b34fb', // common Chinese BLE printers (UART)
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e', // Nordic UART (nRF)
+  // fallback generic GATT service - we will discover if unknown
+];
+
+function log(msg){
+  logEl.textContent = (new Date().toLocaleTimeString()) + ' - ' + msg + '\n' + logEl.textContent;
+}
+
+async function discoverAndConnect(){
+  try{
+    log('Requesting Bluetooth device...');
+
+    // Try to show devices matching known services first, else allow all devices
+    const filters = [
+      { services: [knownServiceUUIDs[0]] },
+      { services: [knownServiceUUIDs[1]] },
+      { namePrefix: 'Niyama' }, // optional hint
+      { namePrefix: 'BT' },
+    ];
+    let options = { acceptAllDevices: true, optionalServices: knownServiceUUIDs.concat(['generic_access']) };
+
+    // Show chooser
+    const device = await navigator.bluetooth.requestDevice(options);
+    bleDevice = device;
+    deviceInfo.textContent = `Selected: ${device.name || 'Unknown name'} (${device.id})`;
+    log('Device selected: ' + (device.name || device.id));
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+
+    log('Connecting to GATT server...');
+    bleServer = await device.gatt.connect();
+
+    log('Discovering services...');
+    // Try known services first
+    for(const s of knownServiceUUIDs){
+      try{
+        const service = await bleServer.getPrimaryService(s);
+        log('Found service ' + s);
+        // try common writable characteristic
+        const char = await findWritableCharacteristic(service);
+        if(char){ writeCharacteristic = char; break; }
+      }catch(e){
+        // ignore missing service
+      }
+    }
+
+    // If still not found, search all services & characteristics
+    if(!writeCharacteristic){
+      log('Searching all services/characteristics for a writable characteristic...');
+      const services = await bleServer.getPrimaryServices();
+      for(const service of services){
+        const chars = await service.getCharacteristics();
+        for(const c of chars){
+          // check if characteristic supports write or writeWithoutResponse
+          const props = c.properties;
+          if(props.write || props.writeWithoutResponse){
+            writeCharacteristic = c;
+            log('Selected characteristic: ' + c.uuid);
+            break;
+          }
+        }
+        if(writeCharacteristic) break;
+      }
+    }
+
+    if(!writeCharacteristic){
+      log('No writable characteristic found. This printer may not expose a BLE write char. Disconnecting.');
+      await bleServer.disconnect();
+      bleServer = null;
+      return;
+    }
+
+    log('Connected and ready. Characteristic UUID: ' + writeCharacteristic.uuid);
+    printBtn.disabled = false;
+    connectBtn.textContent = 'Connected — Disconnect';
+  }catch(err){
+    log('Error during connect: ' + err);
+    console.error(err);
+  }
+}
+
+connectBtn.addEventListener('click', async () => {
+  if(bleDevice && bleDevice.gatt && bleDevice.gatt.connected){
+    log('Disconnecting...');
+    bleDevice.gatt.disconnect();
+    return;
+  }
+  if(!navigator.bluetooth){
+    alert('Web Bluetooth is not available in this browser. Use Chrome/Edge on desktop or Chrome on Android.');
+    return;
+  }
+  await discoverAndConnect();
+});
+
+function onDisconnected(e){
+  log('Device disconnected');
+  writeCharacteristic = null;
+  printBtn.disabled = true;
+  connectBtn.textContent = 'Connect Printer';
+  deviceInfo.textContent = '';
+}
+
+// Build ESC/POS command buffer for a label
+function buildEscPosLabel({item, station, prepISO, shelfHours}) {
+  const ESC = 0x1B;
+  const GS = 0x1D;
+  const encoder = new TextEncoder(); // UTF-8
+
+  const prep = new Date(prepISO);
+  const expiry = new Date(prep.getTime() + shelfHours*3600*1000);
+  const fmt = (d) => {
+    const dd = String(d.getDate()).padStart(2,'0');
+    const mm = String(d.getMonth()+1).padStart(2,'0');
+    const hh = String(d.getHours()).padStart(2,'0');
+    const min = String(d.getMinutes()).padStart(2,'0');
+    return `${dd}/${mm} ${hh}:${min}`;
+  };
+
+  const lines = [
+    '*** KITCHEN LABEL ***',
+    `Item: ${item}`,
+    `Station: ${station || ''}`,
+    `Prep: ${fmt(prep)}`,
+    `Use by: ${fmt(expiry)}`
+  ];
+
+  const parts = [];
+
+  // Initialize
+  parts.push(Uint8Array.from([ESC, 0x40])); // ESC @
+
+  // Center heading
+  parts.push(Uint8Array.from([ESC, 0x61, 0x01])); // ESC a 1
+
+  parts.push(encoder.encode(lines[0] + '\n'));
+
+  // Left align
+  parts.push(Uint8Array.from([ESC, 0x61, 0x00])); // ESC a 0
+
+  // Bold + double size for item line if supported
+  parts.push(Uint8Array.from([ESC, 0x45, 0x01])); // ESC E 1 bold on
+  parts.push(Uint8Array.from([ESC, 0x21, 0x11])); // ESC ! 0x11 double width & height
+  parts.push(encoder.encode(lines[1] + '\n'));
+  parts.push(Uint8Array.from([ESC, 0x45, 0x00])); // ESC E 0 bold off
+  parts.push(Uint8Array.from([ESC, 0x21, 0x00])); // ESC ! 0 normal
+
+  // remaining lines
+  for(let i=2;i<lines.length;i++){
+    parts.push(encoder.encode(lines[i] + '\n'));
+  }
+
+  // Feed and cut (cut may or may not be supported)
+  parts.push(Uint8Array.from([ESC, 0x64, 0x03])); // feed 3 lines
+  parts.push(Uint8Array.from([GS, 0x56, 0x00])); // full cut
+
+  return concatUint8(parts);
+}
+
+// utility to concat Uint8 arrays
+function concatUint8(arr){
+  let total = arr.reduce((s,a)=>s+a.length,0);
+  let out = new Uint8Array(total);
+  let offset = 0;
+  for(const a of arr){ out.set(a, offset); offset += a.length; }
+  return out;
+}
+
+// BLE write helper (chunking)
+async function writeToPrinter(data) {
+  if(!writeCharacteristic) throw new Error('No write characteristic available');
+  const MTU = 180; // safe chunk size — can reduce to 20 if needed
+  for(let i=0;i<data.length;i+=MTU){
+    const chunk = data.slice(i, i+MTU);
+    // Some printers expect writeWithoutResponse; try both
+    if(writeCharacteristic.properties.writeWithoutResponse){
+      await writeCharacteristic.writeValueWithoutResponse(chunk);
+    } else {
+      await writeCharacteristic.writeValue(chunk);
+    }
+    // slight delay to avoid overwhelming device
+    await sleep(40);
+  }
+}
+
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+
+printBtn.addEventListener('click', async () => {
+  try{
+    if(!writeCharacteristic){ log('Printer not connected'); return; }
+    const item = document.getElementById('item').value.trim() || 'Item';
+    const station = document.getElementById('station').value;
+    const shelf = parseInt(document.getElementById('shelf').value || '24', 10);
+    const copies = parseInt(document.getElementById('copies').value || '1', 10);
+    const nowISO = new Date().toISOString();
+
+    log(`Preparing label: ${item} (${copies} copies)`);
+
+    for(let c=0;c<copies;c++){
+      const buf = buildEscPosLabel({item, station, prepISO: nowISO, shelfHours: shelf});
+      await writeToPrinter(buf);
+    }
+
+    log('Print job sent ✅');
+  }catch(err){
+    log('Print error: ' + err);
+    console.error(err);
+  }
+});
+
+</script>
+</body>
+</html>
